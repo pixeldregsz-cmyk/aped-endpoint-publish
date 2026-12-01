@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ApEd #6 — Publish Agent Endpoint</title>
+<style>
+  body { font-family: -apple-system, system-ui, sans-serif; margin: 0; padding: 20px; background: #101014; color: #f2f2f2; }
+  .wrap { max-width: 560px; margin: 0 auto; }
+  h1 { font-size: 22px; margin: 8px 0 4px; }
+  p { line-height: 1.5; color: #cfcfd6; }
+  .card { background: #1a1a21; border: 1px solid #2c2c38; border-radius: 14px; padding: 16px; margin: 14px 0; }
+  .status { font-size: 15px; margin: 6px 0; }
+  .done { color: #57d977; font-weight: 600; }
+  .todo { color: #ffb84d; font-weight: 600; }
+  button { display: block; width: 100%; padding: 16px; margin: 10px 0; font-size: 17px; font-weight: 700; border: 0; border-radius: 12px; background: #2f6bff; color: #fff; }
+  button:disabled { background: #3a3a46; color: #9a9aa6; }
+  input { display: block; width: 100%; box-sizing: border-box; padding: 14px; margin: 10px 0; font-size: 15px; border: 1px solid #2c2c38; border-radius: 12px; background: #101014; color: #f2f2f2; }
+  .addr { word-break: break-all; font-size: 13px; color: #9a9aa6; }
+  .warn { color: #ff7a7a; font-weight: 600; }
+  .small { font-size: 13px; color: #9a9aa6; }
+  code { font-size: 13px; color: #cfcfd6; word-break: break-all; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>ApEd #6 IRON LUNG — Publish the Agent Endpoint</h1>
+  <p>This page makes exactly one write to the ApEd contract: it records the public MCP
+  endpoint address for ape #6 in that ape's on-chain profile, so anyone — a buyer, a
+  marketplace, another agent — can discover the endpoint from the chain itself instead of
+  taking anyone's word for it.</p>
+  <p>The exact call, in plain words: on the ApEd contract
+  (<span class="addr">0x8baf3fe97cbffa5c4055b77a71de4194c55a8121</span>, Base), set token
+  <b>6</b>'s profile key <code>endpoint[mcp]</code> to the endpoint address typed below.
+  Nothing else changes. Only the wallet that owns #6 can make this call — any other
+  wallet's signature simply fails on-chain, so this page is safe to open from a shared link.</p>
+
+  <div class="card">
+    <div class="status">On-chain now for #6, key <code>endpoint[mcp]</code>: <span id="current" class="todo">checking…</span></div>
+  </div>
+
+  <label for="url">Endpoint address (the one thing this page is waiting on)</label>
+  <input id="url" type="url" placeholder="https://…/mcp" autocomplete="off" spellcheck="false">
+  <p class="small">This must be the real, public, permanent address of the running agent.
+  A temporary tunnel address does not belong on-chain — it would be a dead endpoint carved
+  into a permanent record.</p>
+
+  <button id="connect">Connect wallet</button>
+  <div class="addr" id="who"></div>
+  <div class="warn" id="wrongwallet" style="display:none">That wallet does not own #6. Switch to the owner wallet (0x4f98…29fc), then reconnect.</div>
+
+  <button id="publish" disabled>Publish endpoint for #6 — one signature</button>
+
+  <div class="card" id="finish" style="display:none">
+    <p class="done">Published and read back from the chain. ✔</p>
+    <p>The endpoint above is now what the chain itself reports for #6. The static agent
+    file gets regenerated to match, and discovery works the way it was always supposed to:
+    read the profile, get the address, connect.</p>
+  </div>
+
+  <p class="small" id="log"></p>
+</div>
+
+<script>
+"use strict";
+// ---- constants (from the verified ApEdApes v3 source) ----
+const CONTRACT = "0x8baf3fe97cbffa5c4055b77a71de4194c55a8121";
+const TOKEN_ID = 6;
+const KEY = "endpoint[mcp]";
+const OWNER = "0x4f9883c7331ba59a56360ffa3c332e0bc09029fc";
+const BASE_CHAIN_ID = "0x2105"; // 8453
+const RPC = "https://mainnet.base.org";
+const SEL_SET_METADATA = "466648da"; // setMetadata(uint256,string,bytes)
+const SEL_METADATA = "df670be1";     // metadata(uint256,string)
+
+const $ = id => document.getElementById(id);
+const log = m => { $("log").textContent = m; };
+let account = null;
+
+// ---- minimal ABI helpers (no external libraries) ----
+const word = hex => hex.padStart(64, "0");
+const utf8Hex = s => [...new TextEncoder().encode(s)].map(b => b.toString(16).padStart(2, "0")).join("");
+function encodeTail(hexData) {
+  const len = hexData.length / 2;
+  const padded = hexData.padEnd(Math.ceil(hexData.length / 64) * 64 || 64, "0");
+  return word(len.toString(16)) + padded;
+}
+function encodeCall(selector, tokenId, keyStr, valueBytesHex) {
+  const keyHex = utf8Hex(keyStr);
+  const keyTail = encodeTail(keyHex);
+  const valTail = valueBytesHex === null ? null : encodeTail(valueBytesHex);
+  const headSize = valueBytesHex === null ? 2 : 3; // words before tails
+  const off1 = headSize * 32;
+  let data = selector + word(BigInt(tokenId).toString(16)) + word(off1.toString(16));
+  if (valTail !== null) {
+    const off2 = off1 + keyTail.length / 2;
+    data += word(off2.toString(16)) + keyTail + valTail;
+  } else {
+    data += keyTail;
+  }
+  return "0x" + data;
+}
+function decodeBytes(hex) {
+  const clean = hex.replace(/^0x/, "");
+  if (clean.length < 128) return "";
+  const len = parseInt(clean.slice(64, 128), 16);
+  const dataHex = clean.slice(128, 128 + len * 2);
+  const bytes = new Uint8Array([...dataHex.matchAll(/../g)].map(m => parseInt(m[0], 16)));
+  return new TextDecoder().decode(bytes);
+}
+async function rpc(method, params) {
+  const res = await fetch(RPC, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params })
+  });
+  const json = await res.json();
+  if (json.error) throw new Error(json.error.message || "RPC error");
+  return json.result;
+}
+async function readCurrent() {
+  const data = encodeCall(SEL_METADATA, TOKEN_ID, KEY, null);
+  const out = await rpc("eth_call", [{ to: CONTRACT, data }, "latest"]);
+  return decodeBytes(out);
+}
+async function refresh() {
+  try {
+    const cur = await readCurrent();
+    if (cur) {
+      $("current").innerHTML = "";
+      const span = document.createElement("span");
+      span.className = "done"; span.textContent = cur;
+      $("current").appendChild(span);
+      $("finish").style.display = "block";
+    } else {
+      $("current").innerHTML = '<span class="todo">not set yet</span>';
+    }
+  } catch (e) {
+    $("current").textContent = "could not read the chain yet";
+  }
+  updatePublishBtn();
+}
+function urlOk() {
+  const v = $("url").value.trim();
+  return /^https:\/\/\S+$/.test(v);
+}
+function updatePublishBtn() {
+  $("publish").disabled = !(account && account === OWNER && urlOk());
+}
+$("url").addEventListener("input", updatePublishBtn);
+
+$("connect").onclick = async () => {
+  if (!window.ethereum) { log("No wallet found in this browser. Open this page inside your wallet's browser (Coinbase Wallet → browser), then tap Connect."); return; }
+  try {
+    const accounts = await window.ethereum.request({ method: "eth_requestAccounts" });
+    try {
+      await window.ethereum.request({ method: "wallet_switchEthereumChain", params: [{ chainId: BASE_CHAIN_ID }] });
+    } catch (e) {
+      await window.ethereum.request({ method: "wallet_addEthereumChain", params: [{ chainId: BASE_CHAIN_ID, chainName: "Base", nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 }, rpcUrls: [RPC] }] });
+    }
+    account = (accounts[0] || "").toLowerCase();
+    $("who").textContent = "Connected: " + account;
+    $("wrongwallet").style.display = account === OWNER ? "none" : "block";
+    log("");
+    updatePublishBtn();
+  } catch (e) { log("Connection was cancelled or failed. Tap Connect wallet and approve it in your wallet."); }
+};
+
+$("publish").onclick = async () => {
+  const url = $("url").value.trim();
+  try {
+    log("Waiting for your signature…");
+    const data = encodeCall(SEL_SET_METADATA, TOKEN_ID, KEY, utf8Hex(url));
+    const hash = await window.ethereum.request({
+      method: "eth_sendTransaction",
+      params: [{ from: account, to: CONTRACT, data }]
+    });
+    log("Sent. Waiting for it to land on-chain… " + hash);
+    for (let i = 0; i < 60; i++) {
+      const receipt = await rpc("eth_getTransactionReceipt", [hash]);
+      if (receipt) {
+        if (receipt.status !== "0x1") { log("The transaction landed but failed on-chain. Nothing changed."); return; }
+        break;
+      }
+      await new Promise(r => setTimeout(r, 2000));
+      if (i === 59) { log("Still not confirmed after two minutes. Check the transaction in your wallet: " + hash); return; }
+    }
+    const back = await readCurrent();
+    if (back === url) {
+      log("Confirmed — the chain now reports exactly the address you published.");
+    } else {
+      log("Confirmed, but the read-back differs: " + back);
+    }
+    refresh();
+  } catch (e) { log("The publish did not go through. Nothing changed — tap the button and approve it in your wallet."); }
+};
+
+refresh();
+</script>
+</body>
+</html>
